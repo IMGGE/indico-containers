@@ -2,9 +2,8 @@ services:
   # The main Indico container which runs flask
   # The same image is also used to run celery
   indico-web: &indico-web
-    build: worker
-    # privileged is ONLY needed if you want to use LaTeX builds
-    privileged: true
+    image: getindico/indico:3.3.12
+    restart: unless-stopped
     command: /opt/indico/run_indico.sh
     depends_on:
       - indico-redis
@@ -16,16 +15,18 @@ services:
       - PGDATABASE=${PGDATABASE}
     networks:
       - backend
-      - frontend
+      - db-network
     ports:
      # Indico is accessible either via nginx (localhost:8080 by default), or
      # directly via localhost:9090. In that case, static assets are served by flask
-      - "9090:59999"
+      - "127.0.0.1:9090:59999"
     volumes:
-      - 'archive:/opt/indico/archive' # file storage
-      - 'customization:/opt/indico/custom'
-      - 'static-files:/opt/indico/static-shared'
-      - 'indico-logs:/opt/indico/log' # logs
+      - '/opt/indico/archive:/opt/indico/archive' # file storage
+      - '/opt/indico/custom:/opt/indico/custom'
+      - '/opt/indico/static:/opt/indico/static-shared'
+      - '/opt/indico/log:/opt/indico/log' # logs
+      - '/etc/passwd:/etc/passwd:ro'
+      - '/etc/group:/etc/group:ro'
       - type: bind
         source: ${INDICO_CONFIG}
         target: /opt/indico/etc/indico.conf
@@ -42,8 +43,6 @@ services:
     command: /opt/indico/run_celery.sh
     depends_on:
       - indico-redis
-    networks:
-      - backend
     ports: []
   # Indico celery beat
   indico-celery-beat:
@@ -56,38 +55,12 @@ services:
       - backend
     volumes:
       - 'redis:/data'
-  # Postgres
-  indico-postgres:
-    image: postgres:15-bookworm
-    environment:
-      - POSTGRES_USER=${PGUSER}
-      - POSTGRES_PASSWORD=${PGPASSWORD}
-      - POSTGRES_DB=${PGDATABASE}
-    networks:
-      - backend
-    volumes:
-      - 'postgres-data:/var/lib/postgresql/data'
-  # Nginx proxy
-  # Indico can be accessed by default via localhost:8080
-  indico-nginx:
-    image: ghcr.io/nginxinc/nginx-unprivileged:stable-alpine
-    depends_on:
-      - indico-web
-    networks:
-      - frontend
-    ports:
-      - "${NGINX_PORT:-8080}:8080"
-    volumes:
-      - 'static-files:/opt/indico/static:ro'
-      - './nginx.conf:/etc/nginx/conf.d/default.conf:ro'
 
 volumes:
-  postgres-data:
-  archive:
-  static-files:
-  customization:
-  indico-logs:
   redis:
 networks:
   backend: {}
   frontend: {}
+  db-network:
+    name: postgres_db-network
+    external: true

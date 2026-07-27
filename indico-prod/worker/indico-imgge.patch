@@ -1,0 +1,225 @@
+diff --git a/indico/modules/events/registration/models/items.py b/modules/events/registration/models/items.py
+--- a/indico/modules/events/registration/models/items.py   2026-02-23 17:01:37.282303090 +0000
++++ b/modules/events/registration/models/items.py      2026-02-23 18:23:46.796074524 +0000
+@@ -50,7 +50,7 @@
+     """Description of the personal data items that exist on every registration form."""
+ 
+     __titles__ = [None, 'Email Address', 'First Name', 'Last Name', 'Affiliation', 'Title', 'Address',
+-                  'Phone Number', 'Country', 'Position', 'Picture']
++                  'ORCID ID', 'Country', 'Position', 'Picture']
+     email = 1
+     first_name = 2
+     last_name = 3
+diff --git a/indico/modules/users/models/users.py b/modules/users/models/users.py
+--- a/indico/modules/users/models/users.py 2026-02-23 17:01:37.335302914 +0000
++++ b/indico/modules/users/models/users.py    2026-02-23 18:23:47.492072253 +0000
+@@ -162,7 +162,7 @@
+     'last_name': _('family name'),
+     'affiliation': _('affiliation'),
+     'address': _('address'),
+-    'phone': _('phone number'),
++    'phone': _('ORCID ID'),
+     'email': _('primary email address'),
+ }
+ 
+diff --git a/indico/util/passwords.py b/indico/util/passwords.py
+index 6d5c4ebe1a..2562138312 100644
+--- a/indico/util/passwords.py
++++ b/indico/util/passwords.py
+@@ -202,6 +202,3 @@ def validate_secure_password(context, password, *, username='', emails=frozenset
+ 
+     if any(x in password for x in emails):
+         return _('Passwords may not contain your email address.')
+-
+-    if check_password_pwned(password, fast=fast):
+-        return _('This password has been seen in previous data breaches.')
+diff --git a/indico/modules/events/abstracts/fields.py b/indico/modules/events/abstracts/fields.py
+index 6b9a5142f4..e4264db638 100644
+--- a/indico/modules/events/abstracts/fields.py
++++ b/indico/modules/events/abstracts/fields.py
+@@ -94,7 +94,6 @@ class AbstractPersonLinkListField(PersonLinkListFieldBase):
+     def roles(self):
+         roles = [
+             {'name': 'primary', 'label': _('Author'), 'plural': _('Authors'), 'section': True, 'default': True},
+-            {'name': 'secondary', 'label': _('Co-author'), 'plural': _('Co-authors'), 'section': True},
+         ]
+         if self.allow_speakers:
+             roles.append({'name': 'speaker', 'label': _('Speaker'), 'icon': 'microphone'})
+@@ -132,10 +132,24 @@ class AbstractPersonLinkListField(PersonLinkListFieldBase):
+                 raise ValidationError(_('{} has no role').format(person_link.full_name))
+         if (self.require_primary_author and
+                 not any(person_link.author_type == AuthorType.primary for person_link in self.data)):
+-            raise ValidationError(_('You must add at least one author'))
++            raise ValidationError(_('Please add at least one author'))
+         if self.require_speaker and not any(person_link.is_speaker for person_link in self.data):
+-            raise ValidationError(_('You must add at least one speaker'))
++            raise ValidationError(_('Please add exactly one presenting author'))
+ 
++        """check speaker"""
++        if self.require_speaker:
++            speakers = [person_link for person_link in self.data if person_link.is_speaker]
++            if len(speakers) != 1:
++                raise ValidationError(_('Please select only one presenting author'))
++            if not speakers[0].person.email:
++                raise ValidationError(_('Please provide valid email address'))
++
++        """require first name/affiliation for all authors"""
++        for person_link in self.data:
++            if not person_link.first_name:
++                raise ValidationError(_('Please provide first name'))
++            if not person_link.affiliation:
++                raise ValidationError(_('Please provide valid affiliation'))
+ 
+ class AbstractField(QuerySelectField):
+     """A field with dynamic fetching to select an abstract from an event."""
+diff --git a/indico/modules/events/abstracts/placeholders.py b/indico/modules/events/abstracts/placeholders.py
+index a210fde3f2..f73a32c999 100644
+--- a/indico/modules/events/abstracts/placeholders.py
++++ b/indico/modules/events/abstracts/placeholders.py
+@@ -11,9 +11,9 @@ from indico.util.placeholders import Placeholder
+ from indico.web.flask.util import url_for
+ 
+ 
+ __all__ = ('EventTitlePlaceholder', 'EventURLPlaceholder', 'AbstractIDPlaceholder', 'AbstractTitlePlaceholder',
+            'AbstractURLPlaceholder', 'AbstractInvitationURLPlaceholder', 'AbstractTrackPlaceholder',
+-           'AbstractSessionPlaceholder', 'PrimaryAuthorsPlaceholder', 'CoAuthorsPlaceholder',
++           'AbstractSessionPlaceholder', 'PrimaryAuthorsPlaceholder', 'CoAuthorsPlaceholder', 'SpeakersPlaceholder',
+            'SubmitterNamePlaceholder', 'SubmitterFirstNamePlaceholder', 'SubmitterLastNamePlaceholder',
+            'SubmitterTitlePlaceholder', 'TargetAbstractIDPlaceholder', 'TargetAbstractTitlePlaceholder',
+            'TargetSubmitterNamePlaceholder', 'TargetSubmitterFirstNamePlaceholder',
+@@ -130,6 +131,13 @@ class CoAuthorsPlaceholder(Placeholder):
+     def render(cls, abstract):
+         return ', '.join(author.full_name for author in abstract.secondary_authors)
+ 
++class SpeakersPlaceholder(Placeholder):
++    name = 'speakers'
++    description = _('The names of the speakers (separated by commas)')
++
++    @classmethod
++    def render(cls, abstract):
++        return ', '.join([author.full_name for author in (abstract.person_links) if author.is_speaker])
+ 
+ class SubmitterNamePlaceholder(Placeholder):
+     name = 'submitter_name'
+diff --git a/indico/modules/events/abstracts/util.py b/indico/modules/events/abstracts/util.py
+index c239631278..cd6835eefd 100644
+--- a/indico/modules/events/abstracts/util.py
++++ b/indico/modules/events/abstracts/util.py
+@@ -129,13 +129,13 @@ def create_mock_abstract(event):
+ 
+     Brace for geek references.
+     """
+-    User = namedtuple('Author', ['first_name', 'last_name', 'title', 'full_name'])
++    User = namedtuple('Author', ['first_name', 'last_name', 'title', 'full_name','is_speaker'])
+     Track = namedtuple('Track', ['title'])
+     Session = namedtuple('Session', ['title'])
+     ContributionType = namedtuple('ContributionType', ['name'])
+     Contribution = namedtuple('Contribution', ['title', 'track', 'session', 'type', 'locator'])
+     Abstract = namedtuple('Abstract', ['friendly_id', 'title', 'event', 'submitter', 'contribution',
+-                                       'primary_authors', 'secondary_authors', 'locator', 'judgment_comment',
++                                       'person_links', 'primary_authors', 'secondary_authors', 'locator', 'judgment_comment',
+                                        'accepted_track', 'accepted_contrib_type', 'state', 'merged_into'])
+ 
+     class _MockLocator(dict):
+@@ -149,12 +149,12 @@ def create_mock_abstract(event):
+             except KeyError:
+                 raise AttributeError
+ 
+-    englert = User(full_name='Fran\xe7ois Englert', first_name='Fran\xe7ois', last_name='Englert', title='Prof.')
+-    brout = User(full_name='Robert Brout', first_name='Robert', last_name='Brout', title='Prof.')
+-    guralnik = User(full_name='Gerald Guralnik', first_name='Gerald', last_name='Guralnik', title='Prof.')
+-    hagen = User(full_name='Carl Hagen', first_name='Carl', last_name='Hagen', title='Prof.')
+-    kibble = User(full_name='Tom Kibble', first_name='Tom', last_name='Kibble', title='Prof.')
+-    higgs = User(full_name='Peter Higgs', first_name='Peter', last_name='Higgs', title='Prof.')
++    englert = User(full_name='Fran\xe7ois Englert', first_name='Fran\xe7ois', last_name='Englert', title='Prof.', is_speaker=True)
++    brout = User(full_name='Robert Brout', first_name='Robert', last_name='Brout', title='Prof.', is_speaker=False)
++    guralnik = User(full_name='Gerald Guralnik', first_name='Gerald', last_name='Guralnik', title='Prof.', is_speaker=True)
++    hagen = User(full_name='Carl Hagen', first_name='Carl', last_name='Hagen', title='Prof.', is_speaker=False)
++    kibble = User(full_name='Tom Kibble', first_name='Tom', last_name='Kibble', title='Prof.', is_speaker=False)
++    higgs = User(full_name='Peter Higgs', first_name='Peter', last_name='Higgs', title='Prof.', is_speaker=False)
+ 
+     track = Track(title='Higgs Fields')
+     session = Session(title='Higgs Fields Posters')
+@@ -173,6 +173,7 @@ def create_mock_abstract(event):
+                                submitter=brout,
+                                state=AbstractState.accepted,
+                                contribution=contribution,
++                               person_links=[englert, brout, guralnik, hagen, kibble, higgs],
+                                primary_authors=[englert, brout],
+                                secondary_authors=[guralnik, hagen, kibble, higgs],
+                                locator=_MockLocator({'event_id': -314, 'abstract_id': 1235},
+@@ -189,6 +190,7 @@ def create_mock_abstract(event):
+                         submitter=brout,
+                         state=AbstractState.accepted,
+                         contribution=contribution,
++                        person_links=[englert, brout, guralnik, hagen, kibble, higgs],
+                         primary_authors=[englert, brout],
+                         secondary_authors=[guralnik, hagen, kibble, higgs],
+                         locator=_MockLocator({'event_id': -314, 'abstract_id': 1234},
+diff --git a/indico/modules/events/contributions/util.py b/indico/modules/events/contributions/util.py
+--- a/indico/modules/events/contributions/util.py
++++ b/indico/modules/events/contributions/util.py
+@@ -92,6 +90,15 @@
+ 
+ def sort_contribs(contribs, sort_by):
+     mapping = {'number': 'friendly_id', 'name': 'title'}
++
++    CONTRIB_TYPE_ORDER = {
++        'Keynote speaker': 0,
++        'Invited speaker': 1,
++        'Oral presentation': 2,
++        'Flash Talk': 3,
++        'Poster presentation': 4,
++    }
++
+     if sort_by == BOASortField.schedule:
+         key_func = lambda c: (c.start_dt is None, c.start_dt)
+     elif sort_by == BOASortField.session_title:
+@@ -105,7 +112,10 @@
+     elif sort_by == BOASortField.board_number:
+         key_func = attrgetter('board_number')
+     elif sort_by == BOASortField.session_board_number:
+-        key_func = lambda c: (c.session is None, c.session.title.lower() if c.session else '', c.board_number)
++        key_func = lambda c: (
++            CONTRIB_TYPE_ORDER.get(c.type.name if c.type else '', 999),
++            c.friendly_id
++        )
+     elif sort_by == BOASortField.schedule_board_number:
+         key_func = lambda c: (c.start_dt is None, c.start_dt, c.board_number or '')
+     elif sort_by == BOASortField.session_schedule_board:
+--- a/indico/legacy/pdfinterface/latex_templates/inc/contribution.tex
++++ b/indico/legacy/pdfinterface/latex_templates/inc/contribution.tex
+@@ -115,7 +116,12 @@
+     \JINJA{if contrib.session or contrib.board_number}
+     /
+     \JINJA{endif}
+-    \textbf{\VAR{contrib.friendly_id}}
++    {
++        \noindent
++        Abstract ID: \textbf{\VAR{contrib.friendly_id}}
++        \hfill
++        \VAR{_('Type')}: \textbf{\VAR{(contrib.type.name if contrib.type else _('not specified'))}}
++    }
+ 
+     \vspace{1em}
+ 
+@@ -126,9 +132,6 @@
+ 
+     \JINJA{if affiliation_contribs[contrib.id].authors_affil}
+         \footnotesize {
+-            \JINJA{if affiliation_contribs[contrib.id].authors_affil}
+-                \textbf {\VAR{ngettext('Author:', 'Authors:', affiliation_contribs[contrib.id].authors_affil|length)}}
+-            \JINJA{endif}
+             \JINJA{for author, affil_id in affiliation_contribs[contrib.id].authors_affil}
+                 \VAR{author.full_name}\textsuperscript{\VAR{affil_id}}
+                 \JINJA{-if not loop.last-}
+@@ -163,8 +166,7 @@
+     \JINJA{endif}
+ 
+     \JINJA{if corresp_authors.get(contrib.id)}
+-    \textbf {\VAR{ngettext('Corresponding Author:', 'Corresponding Authors:', corresp_authors[contrib.id]|length)}}
+-            \VAR{', '.join(corresp_authors[contrib.id])}
++    \textbf{\VAR{', '.join(corresp_authors[contrib.id])}}
+     \JINJA{endif}
+ 
+     \vspace{0.5em}

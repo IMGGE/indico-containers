@@ -10,13 +10,13 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 USER root
 
 RUN set -ex && \
-    groupadd -r -g 999 indico && \
-    useradd -r -u 999 -g indico -m -d /opt/indico indico && \
+    groupadd -r -g 1001 indico && \
+    useradd -r -u 1001 -g indico -m -d /opt/indico indico && \
     usermod indico --add-subuids 1000000-1065535 --add-subgids 1000000-1065535
 
 RUN set -ex && \
     apt-get update && \
-    apt-get -y install libpq-dev postgresql-client vim less gcc gettext libldap2-dev rsync podman && \
+    apt-get -y install texlive-xetex texlive-full ghostscript libfontconfig1 libpq-dev postgresql-client vim less gcc gettext libldap2-dev rsync patch && \
     apt-get clean
 
 COPY uwsgi.ini /etc/uwsgi.ini
@@ -32,7 +32,7 @@ RUN set -ex && \
     chown -R indico:indico /opt/indico
 
 # XXX do we still need this?
-RUN chmod g=u /etc/passwd
+#RUN chmod g=u /etc/passwd
 
 # all the installations etc can be done using the unprivileged indico user
 USER indico
@@ -42,11 +42,25 @@ RUN set -ex && \
     uv pip install uwsgi
 
 RUN if [ "$tag" = "latest" ]; then \
-    uv pip install indico; \
+    uv pip install --no-cache-dir indico; \
 else \
-    uv pip install indico==${tag}; \
+    uv pip install --no-cache-dir indico==${tag}; \
 fi;
-RUN uv pip install indico-plugins
+RUN uv pip install --no-cache-dir indico-plugins
+
+RUN uv pip install --no-cache-dir git+https://github.com/indico/indico-plugin-jacow
+
+COPY indico-imgge.patch ${INDICO_VIRTUALENV}
+
+RUN /bin/bash -c "cd ${INDICO_VIRTUALENV}/lib/python3.12/site-packages; patch -p1 < ${INDICO_VIRTUALENV}/indico-imgge.patch"
+
+RUN find ${INDICO_VIRTUALENV}/lib/python3.12/site-packages/indico/web/static/dist/js -maxdepth 1 -name "*.js" -exec \
+        sed -i -e "s#\o042Telephone\o042#\o042ORCID ID\o042#g" -e "s#\o042Phone number\o042#\o042ORCID ID\o042#g" -e "s#\o047Phone number\o047#\o047ORCID ID\o047#g" {} \;
+
+RUN find ${INDICO_VIRTUALENV}/lib/python3.12/site-packages/indico -name "*.py" -exec sed -i "s#\o047Speaker\o047#\o047Presenting author\o047#g" {} \;
+
+RUN sed -i -E 's/"phone"in .&&(.*,lockedFieldMessage:U),validate:E\.validators\.maxLength\(100\)/\1/' \
+        ${INDICO_VIRTUALENV}/lib/python3.12/site-packages/indico/web/static/dist/js/module_auth.signup.*.bundle.js
 
 RUN ${INDICO_VIRTUALENV}/bin/indico setup create-symlinks /opt/indico
 
